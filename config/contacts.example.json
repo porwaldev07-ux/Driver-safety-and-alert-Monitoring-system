@@ -1,0 +1,14 @@
+{
+    "emergency_contacts": [
+        {
+            "name": "Contact Name",
+            "email": "contact@example.com",
+            "relation": "Family"
+        }
+    ],
+    "driver_info": {
+        "name": "Driver Name",
+        "phone": "+91-XXXXXXXXXX",
+        "vehicle": "Vehicle Details (Optional)"
+    }
+}

@@ -1,0 +1,566 @@
+import cv2
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+import math
+import time
+from collections import deque
+import numpy as np
+
+# === CONFIG ===
+MODEL_PATH = "face_landmarker.task"  # put file here
+
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+
+EAR_THRESH = 0.25  # below this -> considered closed
+MIN_BLINK_TIME = 0.04  # sec (very short closures ignored)
+MAX_BLINK_TIME = 0.7  # sec (longer than this considered a long close/drowsy)
+DROWSY_TIME = 1.0  # sec of continuous closed -> print warning
+
+GRAPH_SECONDS = 3.0  # how many seconds of EAR history to show in graph
+GRAPH_WIDTH = 220
+GRAPH_HEIGHT = 80
+GRAPH_MARGIN = 6
+
+# === SLEEP / SLEEPY CONFIG ===
+SLEEP_TIME = 2.0  # continuous close -> SLEEP
+LONG_BLINK_MIN = 0.4  # sec
+LONG_BLINK_MAX = 1.5  # sec
+SLEEPY_WINDOW = 30.0  # seconds
+SLEEPY_BLINK_COUNT = 4  # long blinks in window -> SLEEPY
+
+# === INATTENTION CONFIG (added) ===
+INATTENTION_TIME = 2.0  # seconds required to trigger "Focus on the Road"
+YAW_THRESH_DEGREES = 15.0  # absolute yaw > this => considered looking away
+
+# === YAWN CONFIG (added) ===
+MOUTH_UPPER = 13
+MOUTH_LOWER = 14
+MOUTH_LEFT = 61
+MOUTH_RIGHT = 291
+YAWN_DISPLAY_TIME = 5.0  # seconds message stays after yawn detected
+
+MAR_THRESH = 0.50  # mouth wide open
+YAWN_TIME = 3.0  # seconds mouth must stay open
+
+
+# === UTILITIES ===
+def euclidean(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def compute_ear(landmarks, eye_indices, frame_shape):
+    pts = []
+    h, w = frame_shape[0], frame_shape[1]
+
+    for idx in eye_indices:
+        lm = landmarks[idx]
+        x = int(lm.x * w)
+        y = int(lm.y * h)
+        pts.append((x, y))
+
+    # EAR formula (p1..p6)
+    A = euclidean(pts[1], pts[5])
+    B = euclidean(pts[2], pts[4])
+    C = euclidean(pts[0], pts[3])
+
+    if C == 0:
+        return 0.0, pts
+
+    ear = (A + B) / (2.0 * C)
+    return ear, pts
+
+
+def compute_mar(landmarks, frame_shape):
+    h, w = frame_shape[0], frame_shape[1]
+
+    def get_point(idx):
+        lm = landmarks[idx]
+        return (int(lm.x * w), int(lm.y * h))
+
+    upper = get_point(MOUTH_UPPER)
+    lower = get_point(MOUTH_LOWER)
+    left = get_point(MOUTH_LEFT)
+    right = get_point(MOUTH_RIGHT)
+
+    vertical = euclidean(upper, lower)
+    horizontal = euclidean(left, right)
+
+    if horizontal == 0:
+        return 0.0
+
+    return vertical / horizontal
+
+
+def draw_eye_points(frame, pts, color=(0, 255, 0), radius=2):
+    for p in pts:
+        cv2.circle(frame, p, radius, color, -1)
+
+
+def make_graph_image(ear_history, max_len, width=GRAPH_WIDTH, height=GRAPH_HEIGHT):
+    # ear_history: deque of (timestamp, ear)
+    # Draw simple graph onto an image and return BGR image
+    img = np.ones((height, width, 3), dtype=np.uint8) * 30  # dark-ish background
+
+    if len(ear_history) < 2:
+        return img
+
+    # Compute time axis normalized across last GRAPH_SECONDS
+    now = ear_history[-1][0]
+    start_time = now - GRAPH_SECONDS
+
+    xs = []
+    ys = []
+
+    for t, ear in ear_history:
+        x_norm = (t - start_time) / GRAPH_SECONDS
+        if x_norm < 0:
+            continue
+
+        x = int(np.clip(x_norm, 0, 1) * (width - 2 * GRAPH_MARGIN) + GRAPH_MARGIN)
+
+        # EAR range: 0.0 - 0.5 (we map this to graph height)
+        y_norm = 1.0 - np.clip(ear / 0.5, 0.0, 1.0)
+        y = int(y_norm * (height - 2 * GRAPH_MARGIN) + GRAPH_MARGIN)
+
+        xs.append(x)
+        ys.append(y)
+
+    if len(xs) >= 2:
+        pts = np.array(list(zip(xs, ys)), dtype=np.int32)
+        cv2.polylines(img, [pts], isClosed=False, color=(200, 200, 200), thickness=1)
+
+        # Fill area under curve lightly
+        fill_pts = np.vstack(
+            [
+                pts,
+                [
+                    [width - GRAPH_MARGIN, height - GRAPH_MARGIN],
+                    [xs[0], height - GRAPH_MARGIN],
+                ],
+            ]
+        )
+        cv2.fillPoly(img, [fill_pts], color=(40, 40, 40))
+
+        # Mark latest point
+        cv2.circle(img, (xs[-1], ys[-1]), 3, (230, 230, 230), -1)
+
+    # Draw threshold line for EAR_THRESH
+    thr_y_norm = 1.0 - EAR_THRESH / 0.5
+    thr_y = int(thr_y_norm * (height - 2 * GRAPH_MARGIN) + GRAPH_MARGIN)
+    cv2.line(
+        img,
+        (GRAPH_MARGIN, thr_y),
+        (width - GRAPH_MARGIN, thr_y),
+        (80, 80, 80),
+        1,
+    )
+
+    # Add small labels
+    cv2.putText(
+        img,
+        f"EAR",
+        (6, 12),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.4,
+        (200, 200, 200),
+        1,
+    )
+
+    return img
+
+
+# === INIT MediaPipe Tasks Face Landmarker ===
+base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+
+options = vision.FaceLandmarkerOptions(
+    base_options=base_options,
+    num_faces=1,
+    output_face_blendshapes=False,
+    output_facial_transformation_matrixes=False,
+)
+
+detector = vision.FaceLandmarker.create_from_options(options)
+
+# === State variables ===
+blink_count = 0
+closed_start_time = None
+is_closed = False
+last_blink_time = 0
+show_graph_until = 0.0
+# === YAWN state variables (added) ===
+mouth_open_start_time = None
+yawn_detected = False
+yawn_display_until = 0.0
+
+
+ear_history = deque(maxlen=300)  # store (time, ear)
+
+fps_est_time = time.time()
+frame_count_for_fps = 0
+fps = 20.0
+
+sleep_detected = False
+sleepy_detected = False
+long_blink_times = deque()
+
+# === INATTENTION state variables (added) ===
+no_face_start_time = None
+head_away_start_time = None
+focus_alert = False
+
+# === CAMERA LOOP ===
+cap = cv2.VideoCapture(0)
+
+if not cap.isOpened():
+    raise RuntimeError("Cannot open camera")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    # mirror for selfie
+    frame = cv2.flip(frame, 1)
+    h, w = frame.shape[:2]
+
+    # Detect
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    result = detector.detect(mp_image)
+
+    current_time = time.time()
+
+    # Update FPS estimation
+    frame_count_for_fps += 1
+    if current_time - fps_est_time >= 1.0:
+        fps = frame_count_for_fps / (current_time - fps_est_time)
+        fps_est_time = current_time
+        frame_count_for_fps = 0
+
+    # reset focus alert by default; we'll set it True below if either condition holds
+    focus_alert = False
+
+    if result.face_landmarks:
+        face = result.face_landmarks[0]  # first face
+
+        # since face is visible, reset no-face timer
+        no_face_start_time = None
+
+        # compute EARs
+        left_ear, left_pts = compute_ear(face, LEFT_EYE, frame.shape)
+        right_ear, right_pts = compute_ear(face, RIGHT_EYE, frame.shape)
+        ear = (left_ear + right_ear) / 2.0
+
+        # draw only eye points
+        draw_eye_points(frame, left_pts, color=(0, 255, 0), radius=2)
+        draw_eye_points(frame, right_pts, color=(0, 255, 0), radius=2)
+
+        # append to history
+        ear_history.append((current_time, ear))
+
+        # State transitions (open/closed)
+        if ear < EAR_THRESH:
+            if not is_closed:
+                # start of closed interval
+                closed_start_time = current_time
+                is_closed = True
+        else:
+            if is_closed:
+                # closing ended, evaluate duration
+                closed_duration = (
+                    current_time - closed_start_time if closed_start_time else 0.0
+                )
+
+                # count as blink if within blink time window
+                if MIN_BLINK_TIME <= closed_duration <= MAX_BLINK_TIME:
+                    blink_count += 1
+                    last_blink_time = current_time
+                    show_graph_until = current_time + 1.5
+                    print(f"Blink #{blink_count} (duration {closed_duration:.2f}s)")
+
+                    # check if this was a LONG blink (fatigue sign)
+                    if LONG_BLINK_MIN <= closed_duration <= LONG_BLINK_MAX:
+                        long_blink_times.append(current_time)
+                else:
+                    # If very long closure, might already have triggered drowsy text earlier
+                    print(f"Closed for {closed_duration:.2f}s (ignored as blink)")
+
+                # reset
+                is_closed = False
+                closed_start_time = None
+
+        # --- SLEEPY detection (many long blinks) ---
+        while long_blink_times and current_time - long_blink_times[0] > SLEEPY_WINDOW:
+            long_blink_times.popleft()
+
+        sleepy_detected = len(long_blink_times) >= SLEEPY_BLINK_COUNT
+
+        # If currently closed for long -> drowsy
+        if not is_closed:
+            sleep_detected = False
+
+        if is_closed and closed_start_time:
+            closed_duration_now = current_time - closed_start_time
+            if closed_duration_now >= SLEEP_TIME:
+                sleep_detected = True
+                if abs(closed_duration_now - SLEEP_TIME) < 0.12:
+                    print("DROWSY WARNING: sogya kya bkl?")
+
+        # === YAWN DETECTION (added) ===
+        mar = compute_mar(face, frame.shape)
+
+        if mar > MAR_THRESH:
+            if mouth_open_start_time is None:
+                mouth_open_start_time = current_time
+            else:
+                if current_time - mouth_open_start_time >= YAWN_TIME:
+                    yawn_detected = True
+                    yawn_display_until = current_time + YAWN_DISPLAY_TIME
+        else:
+            mouth_open_start_time = None
+            yawn_detected = False
+
+        # === HEAD-POSE / LOOK AWAY DETECTION (added) ===
+        # Use common 6 landmark indices for solvePnP:
+        # 1 - nose tip, 199 - chin, 33 - left eye outer, 263 - right eye outer, 61 - left mouth, 291 - right mouth
+        # These are standard indices used with MediaPipe face mesh for pose estimation. :contentReference[oaicite:1]{index=1}
+        try:
+            pose_idxs = [1, 199, 33, 263, 61, 291]
+            image_points = []
+            for idx in pose_idxs:
+                lm = face[idx]
+                x = lm.x * w
+                y = lm.y * h
+                image_points.append((x, y))
+            image_points = np.array(image_points, dtype="double")
+
+            # 3D model points in mm (generic face model)
+            model_points = np.array(
+                [
+                    (0.0, 0.0, 0.0),  # Nose tip
+                    (0.0, -330.0, -65.0),  # Chin
+                    (-225.0, 170.0, -135.0),  # Left eye left corner
+                    (225.0, 170.0, -135.0),  # Right eye right corner
+                    (-150.0, -150.0, -125.0),  # Left Mouth corner
+                    (150.0, -150.0, -125.0),  # Right mouth corner
+                ],
+                dtype="double",
+            )
+
+            focal_length = w
+            center = (w / 2, h / 2)
+            camera_matrix = np.array(
+                [[focal_length, 0, center[0]], [0, focal_length, center[1]], [0, 0, 1]],
+                dtype="double",
+            )
+            dist_coeffs = np.zeros((4, 1))  # assume no lens distortion
+
+            success, rotation_vec, translation_vec = cv2.solvePnP(
+                model_points,
+                image_points,
+                camera_matrix,
+                dist_coeffs,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+
+            if success:
+                R_mat, _ = cv2.Rodrigues(rotation_vec)
+                proj_mat = np.hstack((R_mat, translation_vec))
+                _, _, _, _, _, _, euler_angles = cv2.decomposeProjectionMatrix(proj_mat)
+                pitch, yaw, roll = euler_angles.flatten()  # degrees
+
+                # consider looking away if |yaw| exceeds threshold
+                if abs(yaw) > YAW_THRESH_DEGREES:
+                    if head_away_start_time is None:
+                        head_away_start_time = current_time
+                    else:
+                        if current_time - head_away_start_time >= INATTENTION_TIME:
+                            focus_alert = True
+                else:
+                    head_away_start_time = None
+            else:
+                # if pose estimation fails for some reason, don't keep head_away timer running
+                head_away_start_time = None
+        except Exception:
+            # any landmark indexing/solvePnP error -> reset head_away timer
+            head_away_start_time = None
+
+    else:
+        mouth_open_start_time = None
+        yawn_detected = False
+
+        # no face detected - still append a 0 EAR to keep the timeline flowing
+        ear_history.append((current_time, 0.0))
+
+        # start/continue no-face timer
+        if no_face_start_time is None:
+            no_face_start_time = current_time
+        else:
+            if current_time - no_face_start_time >= INATTENTION_TIME:
+                focus_alert = True
+
+        # reset head_away timer while face absent
+        head_away_start_time = None
+
+    # BUILD graph image from history
+    graph_img = make_graph_image(
+        ear_history,
+        max_len=int(GRAPH_SECONDS * fps),
+        width=GRAPH_WIDTH,
+        height=GRAPH_HEIGHT,
+    )
+
+    # overlay bottom-right
+    gh, gw = graph_img.shape[:2]
+    x0 = w - gw - 10
+    y0 = h - gh - 10
+    frame[y0 : y0 + gh, x0 : x0 + gw] = graph_img
+
+    # temporary big graph
+    if current_time <= show_graph_until:
+        big_w, big_h = 320, 140
+        big_img = cv2.resize(graph_img, (big_w, big_h))
+        bx, by = 10, 10
+        frame[by : by + big_h, bx : bx + big_w] = big_img
+        cv2.putText(
+            frame,
+            "Recent EAR (blink)",
+            (bx + 6, by + 14),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (200, 200, 200),
+            1,
+        )
+
+    # HUD
+    ear_display = ear_history[-1][1] if len(ear_history) else 0.0
+
+    cv2.putText(
+        frame,
+        f"EAR: {ear_display:.2f}",
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 0),
+        2,
+    )
+
+    cv2.putText(
+        frame,
+        f"Blinks: {blink_count}",
+        (10, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 200, 0),
+        2,
+    )
+
+    cv2.putText(
+        frame,
+        f"FPS: {fps:.1f}",
+        (10, 90),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (200, 200, 200),
+        1,
+    )
+
+    # === DISPLAY WARNINGS ===
+    # Priority: Focus alert > Sleep (SOGYA) > Sleepy (NEEND)
+    if focus_alert:
+        # exact requested message
+        cv2.putText(
+            frame,
+            "Focus on the Road",
+            (int(w * 0.22), int(h * 0.45)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.4,
+            (0, 0, 255),
+            4,
+        )
+    elif sleep_detected:
+        cv2.putText(
+            frame,
+            "SOGYA KYA BKL?",
+            (int(w * 0.25), int(h * 0.45)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.4,
+            (0, 0, 255),
+            4,
+        )
+
+    elif current_time <= yawn_display_until:
+        # ---- Text 1: Yawning Detected ----
+        text1 = "Yawning Detected"
+        scale1 = 1.2
+        thickness1 = 3
+
+        (tw1, th1), _ = cv2.getTextSize(
+            text1,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale1,
+            thickness1,
+        )
+
+        x1 = int(w * 0.23)
+        y1 = int(h * 0.48)
+
+        x1 = min(x1, w - tw1 - 10)
+
+        cv2.putText(
+            frame,
+            text1,
+            (x1, y1),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale1,
+            (0, 165, 255),
+            thickness1,
+        )
+
+        # ---- Text 2: Instruction ----
+        text2 = "Slow down, stop safely, and take a short break"
+        scale2 = 0.8
+        thickness2 = 2
+
+        (tw2, th2), _ = cv2.getTextSize(
+            text2,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale2,
+            thickness2,
+        )
+
+        x2 = int(w * 0.12)
+        y2 = int(h * 0.56)
+
+        x2 = min(x2, w - tw2 - 10)
+
+        cv2.putText(
+            frame,
+            text2,
+            (x2, y2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale2,
+            (0, 165, 255),
+            thickness2,
+        )
+
+    elif sleepy_detected:
+        cv2.putText(
+            frame,
+            "NEEND AA RAHI HAI",
+            (int(w * 0.28), int(h * 0.45)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.2,
+            (0, 255, 255),
+            3,
+        )
+
+    cv2.imshow("Eyes + EAR Graph", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+cap.release()
+cv2.destroyAllWindows()

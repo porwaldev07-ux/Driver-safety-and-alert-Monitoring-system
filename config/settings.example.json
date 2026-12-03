@@ -1,0 +1,53 @@
+{
+    "thresholds": {
+        "ear_threshold": 0.25,
+        "mar_threshold": 0.50,
+        "yaw_threshold_degrees": 15.0,
+        "min_blink_time": 0.04,
+        "max_blink_time": 0.7,
+        "sleep_time": 4.0,
+        "drowsy_time": 1.0,
+        "yawn_time": 3.0,
+        "inattention_time": 4.0,
+        "sos_hold_time": 5.0,
+        "sos_cooldown": 300.0,
+        "sleepy_window": 30.0,
+        "sleepy_blink_count": 4,
+        "long_blink_min": 0.4,
+        "long_blink_max": 1.5
+    },
+    "display": {
+        "graph_seconds": 3.0,
+        "graph_width": 220,
+        "graph_height": 80,
+        "fps_target": 30,
+        "window_width": 1280,
+        "window_height": 720
+    },
+    "email": {
+        "smtp_server": "smtp.gmail.com",
+        "smtp_port": 587,
+        "sender_email": "YOUR_EMAIL@gmail.com",
+        "sender_password": "YOUR_APP_PASSWORD_HERE",
+        "enabled": true
+    },
+    "audio": {
+        "enabled": true,
+        "volume": 0.8,
+        "use_tts": true
+    },
+    "logging": {
+        "enabled": true,
+        "log_directory": "logs",
+        "csv_format": true
+    },
+    "analytics": {
+        "fatigue_weights": {
+            "drowsy_events": 30,
+            "yawn_count": 10,
+            "attention_lapses": 15,
+            "long_blinks": 5,
+            "low_blink_rate": 10
+        }
+    }
+}
