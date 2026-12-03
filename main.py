@@ -1,59 +1,84 @@
 import cv2
 import sys
 import os
+import shutil
+import urllib.request
 
 # Ensure we can import from local directories
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from core.face_monitor import FaceMonitor
-from core.hand_gesture import HandGestureDetector
 from core.alert_manager import AlertManager
 from core.analytics_engine import AnalyticsEngine
-from services.email_service import EmailService
-from services.location_service import LocationService
 from services.audio_service import AudioService
 from ui.display import DisplayManager
-from utils.config import load_config, load_contacts
+from utils.config import load_config
 from utils.logger import SessionLogger
+
+FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
+
+
+def ensure_settings(config_path, example_path):
+    """Create settings.json from settings.example.json if missing."""
+    if not os.path.exists(config_path):
+        if os.path.exists(example_path):
+            print(f"Creating {config_path} from {example_path}...")
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            shutil.copyfile(example_path, config_path)
+        else:
+            print(f"ERROR: Neither {config_path} nor {example_path} found.")
+            return False
+    return True
+
+
+def ensure_face_model(face_model_path):
+    """Ensure the MediaPipe face landmarker model exists, downloading it if needed."""
+    if os.path.exists(face_model_path):
+        return True
+
+    os.makedirs(os.path.dirname(face_model_path), exist_ok=True)
+
+    # Fallback for dev: check if it's in root
+    if os.path.exists('face_landmarker.task'):
+        print("Found face model in root, copying to assets/models...")
+        shutil.copy('face_landmarker.task', face_model_path)
+        return True
+
+    print(f"Face model not found at {face_model_path}. Downloading...")
+    try:
+        urllib.request.urlretrieve(FACE_MODEL_URL, face_model_path)
+        print("Face model downloaded successfully.")
+        return True
+    except Exception as e:
+        print(f"ERROR: Failed to download face model: {e}")
+        return False
+
 
 def main():
     print("Initializing Driver Safety System...")
-    
+
     # 1. Load Configuration
     config_path = 'config/settings.json'
-    contacts_path = 'config/contacts.json'
-    
+    example_config_path = 'config/settings.example.json'
+
+    if not ensure_settings(config_path, example_config_path):
+        return
+
     config = load_config(config_path)
-    contacts = load_contacts(contacts_path)
-    
-    if not config or not contacts:
+    if not config:
         print("CRITICAL: Failed to load configuration.")
         return
 
-    # 2. Check Models
+    # 2. Check / Download Face Model
     face_model_path = 'assets/models/face_landmarker.task'
-    hand_model_path = 'assets/models/hand_landmarker.task'
-    
-    if not os.path.exists(face_model_path):
-        # Fallback for dev: check if it's in root
-        if os.path.exists('face_landmarker.task'):
-            print("Found face model in root, copying to assets/models...")
-            import shutil
-            if not os.path.exists('assets/models'): os.makedirs('assets/models')
-            shutil.copy('face_landmarker.task', face_model_path)
-        else:
-            print(f"ERROR: Face model not found at {face_model_path}")
-            print("Please download it from MediaPipe website.")
-            return
+    if not ensure_face_model(face_model_path):
+        return
 
-    if not os.path.exists(hand_model_path):
-        print(f"WARNING: Hand model not found at {hand_model_path}")
-        print("SOS Gesture detection will be disabled until model is downloaded.")
-    
     # 3. Initialize Services
     try:
-        location_service = LocationService()
-        email_service = EmailService(config, contacts)
         audio_service = AudioService(config)
     except Exception as e:
         print(f"Error initializing services: {e}")
@@ -62,12 +87,7 @@ def main():
     # 4. Initialize Core
     try:
         face_monitor = FaceMonitor(face_model_path, config)
-        
-        hand_detector = None
-        if os.path.exists(hand_model_path):
-            hand_detector = HandGestureDetector(hand_model_path, config)
-            
-        alert_manager = AlertManager(audio_service, email_service)
+        alert_manager = AlertManager(audio_service)
         analytics = AnalyticsEngine(config)
     except Exception as e:
         print(f"Error initializing core modules: {e}")
@@ -85,10 +105,10 @@ def main():
     if not cap.isOpened():
         print("Error: Cannot open camera.")
         return
-        
+
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, config['display']['window_width'])
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config['display']['window_height'])
-    
+
     print("System Running. Press 'q' to exit.")
 
     try:
@@ -96,51 +116,31 @@ def main():
             ret, frame = cap.read()
             if not ret:
                 break
-                
-            frame = cv2.flip(frame, 1) # Mirror view
-            
+
+            frame = cv2.flip(frame, 1)  # Mirror view
+
             # --- DETECTION ---
             face_data = face_monitor.detect(frame)
-            
-            gesture_data = {}
-            if hand_detector:
-                gesture_data = hand_detector.detect_namaste(frame)
-            
+
             # --- ALERTS ---
-            detection_alert = alert_manager.process_alerts(face_data, gesture_data)
-        
+            detection_alert = alert_manager.process_alerts(face_data)
+
             # --- ANALYTICS ---
             analytics.update(face_data, detection_alert)
             session_stats = analytics.get_session_summary()
-            
+
             # --- LOGGING ---
             if face_data.get('blink_detected'):
                 logger.log_blink(face_data['blink_duration'], face_data['avg_ear'])
-            
+
             if detection_alert:
                 logger.log_alert(detection_alert['type'])
-                
-            # --- SOS HANDLING ---
-            if gesture_data.get('sos_triggered') and not gesture_data.get('email_sent'):
-                print("SOS TRIGGERED! Sending email in background...")
-                gesture_data['email_sent'] = True
-                
-                # Send email in background thread to avoid freezing UI
-                def send_sos_email():
-                    loc = location_service.get_current_location()
-                    success = email_service.send_sos_alert(loc)
-                    if success:
-                        audio_service.play_alert('SOS_TRIGGERED')
-                
-                import threading
-                threading.Thread(target=send_sos_email, daemon=True).start()
 
             # --- RENDER UI ---
             display.render_frame(
-                frame, 
-                face_data, 
-                gesture_data, 
-                session_stats, 
+                frame,
+                face_data,
+                session_stats,
                 alert_manager.get_alert_history(),
                 is_audio_playing=audio_service.is_playing
             )
